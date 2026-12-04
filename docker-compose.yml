@@ -1,0 +1,115 @@
+# Local infrastructure for development: 4 PostgreSQL 16 instances (meta + 3 shards)
+# and a Google Cloud Storage emulator. The API itself runs on the host (npm run start:dev).
+#
+# Ports, credentials and database names match .env.example, so no .env change is needed.
+#
+#   docker compose up -d      start everything in the background
+#   docker compose ps         check that every service is healthy
+#   docker compose down       stop (data is kept in named volumes)
+#   docker compose down -v    stop and delete all data
+
+name: hmsquare-orders
+
+x-postgres: &postgres
+  image: postgres:16-alpine
+  restart: unless-stopped
+  healthcheck:
+    test: ['CMD-SHELL', 'pg_isready -U orders -d $${POSTGRES_DB}']
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: orders
+  POSTGRES_PASSWORD: orders
+
+services:
+  postgres-meta:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+      POSTGRES_DB: orders_meta
+    ports:
+      - '5432:5432'
+    volumes:
+      - pg-meta:/var/lib/postgresql/data
+
+  postgres-shard-0:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+      POSTGRES_DB: orders_shard_0
+    ports:
+      - '5433:5432'
+    volumes:
+      - pg-shard-0:/var/lib/postgresql/data
+
+  postgres-shard-1:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+      POSTGRES_DB: orders_shard_1
+    ports:
+      - '5434:5432'
+    volumes:
+      - pg-shard-1:/var/lib/postgresql/data
+
+  postgres-shard-2:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+      POSTGRES_DB: orders_shard_2
+    ports:
+      - '5435:5432'
+    volumes:
+      - pg-shard-2:/var/lib/postgresql/data
+
+  gcs:
+    image: fsouza/fake-gcs-server:1.56.1
+    restart: unless-stopped
+    command:
+      - -scheme
+      - http
+      - -port
+      - '4443'
+      - -backend
+      - filesystem
+      - -filesystem-root
+      - /storage
+      - -external-url
+      - http://localhost:4443
+      - -log-level
+      - warn
+    ports:
+      - '4443:4443'
+    volumes:
+      - gcs-data:/storage
+
+  # One-shot job: creates the bucket named in .env (GCS_BUCKET) once the emulator is up, then exits.
+  gcs-create-bucket:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      - gcs
+    restart: 'no'
+    environment:
+      BUCKET: ${GCS_BUCKET:-local-orders-bucket}
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - |
+        set -e
+        until curl -sf http://gcs:4443/storage/v1/b > /dev/null; do sleep 1; done
+        code=$$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+          -H 'content-type: application/json' \
+          -d "{\"name\":\"$$BUCKET\"}" \
+          'http://gcs:4443/storage/v1/b?project=local-emulator')
+        case "$$code" in
+          200|409) echo "Bucket \"$$BUCKET\" is ready" ;;
+          *) echo "Could not create bucket \"$$BUCKET\" (HTTP $$code)"; exit 1 ;;
+        esac
+
+volumes:
+  pg-meta:
+  pg-shard-0:
+  pg-shard-1:
+  pg-shard-2:
+  gcs-data:
